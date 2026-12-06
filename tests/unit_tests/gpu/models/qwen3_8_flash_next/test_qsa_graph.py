@@ -14,11 +14,14 @@ from torch.testing._internal.common_utils import DeterministicGuard
 from torch.utils._pytree import tree_leaves, tree_map
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.qwen3_8_flash_next import build_model_config
 from torchtitan.models.qwen3_8_flash_next.attention import (
     _expand_selected_tokens,
     _selected_block_scores,
+    QSAAttention,
     QSAIndexerLoss,
     QSAIndexMetadata,
 )
@@ -162,3 +165,75 @@ def test_indexer_scores_bf16_tc_and_expand_tokens_compiled():
         assert empty_scores.shape == (3, 0)
     finally:
         LocalCompileConfig(regions=[]).apply()
+
+
+def test_indexer_select_blocks_not_recomputed_under_remat():
+    """Full activation remat retains _select_blocks output instead of replaying it."""
+    torch.manual_seed(0)
+    num_tokens = 512
+    config = build_model_config(
+        "debugmodel",
+        seq_len=num_tokens,
+        parallelism=ParallelismConfig(),
+        indexer_loss=QSAIndexerLoss.Config(coeff=1.0),
+    )
+    attention_cfg = config.layers[3].attention
+    assert isinstance(attention_cfg, QSAAttention.Config)
+    indexer_cfg = attention_cfg.indexer
+    ref_indexer = indexer_cfg.build().cuda()
+    ref_indexer.init_states()
+    for parameter in ref_indexer.parameters():
+        parameter.data = parameter.data.bfloat16()
+
+    remat_indexer = indexer_cfg.build().cuda()
+    remat_indexer.init_states()
+    for parameter in remat_indexer.parameters():
+        parameter.data = parameter.data.bfloat16()
+    remat_indexer.load_state_dict(ref_indexer.state_dict())
+
+    class _RematContainer(Module):
+        def __init__(self, indexer: Module):
+            super().__init__()
+            self.layers = ModuleList([indexer])
+
+    FullActivationRematConfig().apply(_RematContainer(remat_indexer))
+
+    positions = torch.arange(num_tokens, device="cuda")
+    metadata = QSAIndexMetadata.from_inputs(
+        positions,
+        padding_mask_T=torch.zeros(num_tokens, dtype=torch.bool, device="cuda"),
+        compress_ratio=4,
+    )
+    input_base = torch.randn(
+        num_tokens, config.dim, device="cuda", dtype=torch.bfloat16
+    )
+
+    with (
+        mock.patch.dict(os.environ, {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}),
+        DeterministicGuard(True),
+    ):
+        ref_input = input_base.detach().requires_grad_(True)
+        ref_indices, ref_scores = ref_indexer(
+            ref_input, positions=positions, metadata=metadata
+        )
+        ref_scores.nan_to_num(0.0).sum().backward()
+
+        with mock.patch.object(
+            remat_indexer, "_select_blocks", wraps=remat_indexer._select_blocks
+        ) as spy_select:
+            remat_input = input_base.detach().requires_grad_(True)
+            remat_indices, remat_scores = remat_indexer(
+                remat_input, positions=positions, metadata=metadata
+            )
+            remat_scores.nan_to_num(0.0).sum().backward()
+            assert spy_select.call_count == 1
+
+    assert torch.equal(remat_indices, ref_indices)
+    torch.testing.assert_close(remat_scores, ref_scores, atol=0, rtol=0)
+    assert remat_input.grad is not None and ref_input.grad is not None
+    torch.testing.assert_close(remat_input.grad, ref_input.grad, atol=0, rtol=0)
+    for (name, remat_param), (_, ref_param) in zip(
+        remat_indexer.named_parameters(), ref_indexer.named_parameters(), strict=True
+    ):
+        assert remat_param.grad is not None and ref_param.grad is not None, name
+        torch.testing.assert_close(remat_param.grad, ref_param.grad, atol=0, rtol=0)
